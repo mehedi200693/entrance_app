@@ -194,16 +194,71 @@ app.get('/api/get-system-date', async (req, res) => {
 });
 
 // 📥 ৩. কালেকশন শিট ডাটা API
+// ✅ Collection Sheet - App Date দিয়া টার্গেট হিসাব করবে
 app.get('/api/get-collection-data', async (req, res) => {
-    const sql = "SELECT * FROM active_loans WHERE status = 'Active'";
-    try {
-        const [results] = await db.query(sql);
-        
-       return res.status(200).json(sanitizeData(results));
-    } catch (err) {
-        console.log("Get Collection Data Database Error: ", err);
-        return res.status(500).json({ error: "ডাটা আনতে সমস্যা হয়েছে:" + err.message });
-    }
+  try {
+    const { company_id, branch_code, officer_code, samity_code, date } = req.query;
+    const appDateStr = date || new Date().toISOString().slice(0,10);
+    const appDate = new Date(appDateStr);
+
+    const [rows] = await db.query(
+      `SELECT * FROM active_loans WHERE company_id=? AND status='Active' AND branch_code=? AND (officer_code=? OR ?='') AND (samity_code=? OR ?='')`,
+      [company_id, branch_code, officer_code, officer_code, samity_code, samity_code]
+    );
+
+    const out = rows.map(r => {
+      const disb = new Date(r.disburseDate);
+      const first = new Date(r.first_installment_date || r.disburseDate);
+      const totalInst = r.total_installment || (r.loan_type === 'Weekly' ? 28 : 120);
+      const perKisti = Math.round(parseFloat(r.totalDue || 0) / 1); // নিচে ঠিক হিসাব
+
+      // ✅ টোটাল কিস্তি থেকে ১ কিস্তির টাকা বের করবো - disburseAmount / totalInst না, total_repay / totalInst
+      // আপনার টেবিলে total_repay না থাকলে totalDue দিয়া হিসাব - নিচেরটা ব্যবহার করেন
+      const totalRepay = parseFloat(r.total_repay || r.totalDue || 0);
+      const oneKisti = totalInst > 0 ? Math.round(totalRepay / totalInst) : 0;
+
+      // ✅ কয় নম্বর কিস্তি আজকে? 
+      // Daily: firstDate থেকে appDate পর্যন্ত দিন গুনবো
+      // Weekly: সপ্তাহ গুনবো
+      let kistiNo = 0;
+      if (appDate >= first) {
+        if (r.loan_type === 'Weekly') kistiNo = Math.floor((appDate - first) / (7*24*60*60*1000)) + 1;
+        else kistiNo = Math.floor((appDate - first) / (24*60*60*1000)) + 1;
+      }
+
+      // ✅ টার্গেট লজিক - এইটাই আপনি চাইছেন
+      let targetToday = 0;
+      if (appDate < first) {
+        targetToday = 0; // ✅ আজকে ঋণ দিছে, আজকে টার্গেট ০
+      } else if (kistiNo > totalInst) {
+        targetToday = 0; // ✅ ১২০ দিন শেষ, টার্গেট আবার ০
+      } else {
+        targetToday = oneKisti; // ✅ ১২০ দিন পর্যন্ত প্রতিদিন ১ কিস্তির টার্গেট
+      }
+
+      return {
+        id: r.member_id,
+        name: r.name,
+        ac_no: r.member_id,
+        disburseDate: r.disburseDate,
+        disburseAmount: r.disburseAmount,
+        totalDue: r.totalDue,
+        total_balance: r.total_balance,
+        totalSavings: r.totalSavings || 0,
+        accumulatedDue: r.accumulatedDue || 0, // ✅ বকেয়া
+        previous_due: r.accumulatedDue || 0,
+        targetToday: targetToday,
+        collected: 0,
+        installment_collected: 0,
+        kistiNo: kistiNo,
+        loan_type: r.loan_type,
+        type: parseFloat(r.totalDue) > 0 ? 'Active' : 'Savings Only',
+        isSavedToday: r.isSavedToday || false,
+      };
+    });
+
+    res.json(out);
+  } catch (err) { res.status(500).json({ error: err.message }); }
 });
 
 // 3.1 ফিন্যান্সিয়াল রিপোর্ট প্রিন্ট HTML
@@ -326,29 +381,107 @@ app.post('/api/save-draft-collection', async (req, res) => {
     res.status(500).json({ error: "কিছু সদস্যের ডাটা সেভ করা যায়নি!" });
   }
 });
+// ✅ FINAL - Final Submit - 3 ঘর আলাদা কিন্তু যুক্ত: total_balance, accumulatedDue, advance
 app.post('/api/final-submit-collection', async (req, res) => {
-  const { members } = req.body;
-  if (!members || members.length === 0) {
-    return res.status(400).json({ error: "পর্যাপ্ত ডাটা নেই!" });
-  }
-
   try {
-    for (const member of members) {
-      const kisti = parseFloat(member.collected || 0);
-      const sanchay = parseFloat(member.savingsInput || 0);
-      const closingDue = parseFloat(member.closing_due ?? member.accumulatedDue ?? 0);
+    const { company_id, members, branch_code, samity_code, date } = req.body;
+    const appDateStr = date || new Date().toISOString().slice(0, 10);
 
-      // ✅ Final - এখন বকেয়া ফাইনাল + লক + মোট আদায়ে যোগ
-      const sql = `UPDATE active_loans SET collected = ?, savingsInput = ?, accumulatedDue = ?, totalCollected = totalCollected + ?, isSavedToday = 'true' WHERE id = ?`;
+    // ১. টিক দেওয়া সদস্য
+    const tickedIds = members.map(m => m.id.toString());
 
-      await db.query(sql, [kisti, sanchay, closingDue, kisti, member.id]);
+    for (const m of members) {
+      const target = parseFloat(m.targetToday || 0);
+      const paid = parseFloat(m.collected || 0);
+      const savings = parseFloat(m.savingsInput || 0);
+      const vs = parseFloat(m.vsInput || 0);
+
+      // আগের বকেয়া + এডভান্স জানতে হবে
+      const [rows] = await db.query(
+        `SELECT accumulatedDue, total_balance, advance_amount FROM active_loans WHERE member_id = ? AND company_id = ? LIMIT 1`,
+        [m.id, company_id]
+      );
+      const old = rows[0] || {};
+      const openingBokea = parseFloat(old.accumulatedDue || 0);
+      const oldAdvance = parseFloat(old.advance_amount || 0);
+
+      // মোট দেওয়ার কথা = বকেয়া + আজকের টার্গেট - আগের এডভান্স
+      const totalNeed = Math.max(0, openingBokea + target - oldAdvance);
+
+      let closingBokea = 0;
+      let newAdvance = 0;
+
+      if (paid >= totalNeed) {
+        // বেশি দিছে -> বকেয়া 0, বাকিটা এডভান্স
+        closingBokea = 0;
+        newAdvance = paid - totalNeed;
+      } else {
+        // কম দিছে -> বাকিটা বকেয়া
+        closingBokea = totalNeed - paid;
+        newAdvance = 0;
+      }
+
+      await db.query(
+        `UPDATE active_loans SET
+          collected = collected + ?,
+          totalSavings = totalSavings + ? + ?,
+          total_balance = GREATEST(0, total_balance - ?),
+          accumulatedDue = ?,
+          closing_due = ?,
+          advance_amount = ?,
+          isSavedToday = 'true'
+        WHERE member_id = ? AND company_id = ?`,
+        [paid, savings, vs, paid, closingBokea, closingBokea, newAdvance, m.id, company_id]
+      );
+
+      // Schedule আপডেট
+      if (paid > 0) {
+        await db.query(
+          `UPDATE loan_schedules SET status = ?, paid_amount = ? WHERE member_id = ? AND installment_date = ? AND status = 'Pending' LIMIT 1`,
+          [paid >= target ? 'Paid' : 'Partial', paid, m.id, appDateStr]
+        );
+      }
     }
 
-    res.status(200).json({ message: "Final Submit হয়ে লক হয়েছে!" });
+    // ২. টিক দেয় নাই - ০ টাকা দিছে ধরে নিবো
+    const [all] = await db.query(
+      `SELECT * FROM active_loans WHERE company_id = ? AND status = 'Active' AND branch_code = ? AND samity_code = ?`,
+      [company_id, branch_code, samity_code]
+    );
 
+    for (const row of all) {
+      if (tickedIds.includes(row.member_id.toString())) continue;
+      if (row.isSavedToday === 'true' || row.isSavedToday === true) continue;
+
+      const first = new Date(row.first_installment_date);
+      const appD = new Date(appDateStr);
+      if (appD < first) continue;
+
+      const totalInst = row.total_installment || 120;
+      const oneKisti = Math.round(parseFloat(row.total_repay || row.totalDue || 0) / totalInst);
+      const kistiNo = row.loan_type === 'Weekly'
+        ? Math.floor((appD - first) / (7 * 24 * 60 * 60 * 1000)) + 1
+        : Math.floor((appD - first) / (24 * 60 * 60 * 1000)) + 1;
+      if (kistiNo > totalInst) continue;
+
+      // দেয় নাই -> স্থিতি একই থাকবে, বকেয়া + টার্গেট বাড়বে
+      // এডভান্স থাকলে এডভান্স থেকে কাটবে
+      const openingBokea = parseFloat(row.accumulatedDue || 0);
+      const oldAdvance = parseFloat(row.advance_amount || 0);
+      let newBokea = openingBokea + oneKisti - oldAdvance;
+      let newAdvance = 0;
+      if (newBokea < 0) { newAdvance = -newBokea; newBokea = 0; }
+
+      await db.query(
+        `UPDATE active_loans SET accumulatedDue = ?, closing_due = ?, advance_amount = ?, isSavedToday = 'true' WHERE member_id = ? AND company_id = ?`,
+        [newBokea, newBokea, newAdvance, row.member_id, company_id]
+      );
+    }
+
+    res.json({ success: true, message: "Final Submit হইছে - স্থিতি, বকেয়া, এডভান্স আলাদা হিসাব হইছে" });
   } catch (err) {
-    console.log(err);
-    res.status(500).json({ error: "কিছু সদস্যের ডাটা সেভ করা যায়নি!" });
+    console.error(err);
+    res.status(500).json({ success: false, message: err.message });
   }
 });
 
@@ -1328,7 +1461,7 @@ app.post('/api/loan-disburse', async (req, res) => {
       return res.status(400).json({ error: 'Invalid disburse amount' });
     }
 
-    // ডুপ্লিকেট Disburse চেক (যদি ইতিমধ্যে Disbursed হয়ে থাকে)
+    // ✅ [১ম কোড] ডুপ্লিকেট Disburse চেক
     if (b.proposal_id) {
       const [existing] = await db.query(
         `SELECT status FROM loan_proposals WHERE id = ?`,
@@ -1342,7 +1475,7 @@ app.post('/api/loan-disburse', async (req, res) => {
     const type = b.loan_type || b.installment_type || 'Daily';
     const duration = Number(b.duration_month || (type === 'Weekly' ? 7 : 5));
 
-    // ✅ আপনার ফাইনাল নিয়ম - Daily: 20% লাভ, 120 কিস্তি | Weekly: 40% লাভ, 28 কিস্তি
+    // ✅ [১ম কোড] ফাইনাল হিসাব - Daily: 20% লাভ, 120 কিস্তি | Weekly: 40% লাভ, 28 কিস্তি
     const profitPct = type === 'Weekly' ? 40 : 20;
     const instNo = type === 'Weekly' ? 28 : 120;
     const totalSC = Math.round((amount * profitPct) / 100);
@@ -1350,7 +1483,7 @@ app.post('/api/loan-disburse', async (req, res) => {
     const totalInst = Math.round(totalRepay / instNo);
     const principalInst = Math.round(amount / instNo);
     const scInst = Math.round(totalSC / instNo);
-    const defaultWelfare = Math.round(amount * 0.01); // ভিডিও: 20000 -> 200
+    const defaultWelfare = Math.round(amount * 0.01); // 20000 -> 200
     const finalWelfare =
       b.welfare_fund !== undefined && b.welfare_fund !== null
         ? Number(b.welfare_fund)
@@ -1364,18 +1497,20 @@ app.post('/api/loan-disburse', async (req, res) => {
       return `${y}-${m}-${d}`;
     };
 
-    // ✅ 1st Installment Date: Disburse Date + 2 দিন (ভিডিও: 20-11 -> 22-11)
-    const [yr, mo, dy] = String(b.disburse_date).split('-').map(Number);
+    // ✅ [১ম কোড] 1st Installment Date: Disburse Date + 2 দিন (ভিডিও: 20-11 -> 22-11)
+    // disburse_date না পাঠালে আজকের তারিখ ধরবে (২য় কোডের সুবিধা)
+    const disburseDateStr = b.disburse_date || toDateStr(new Date());
+    const [yr, mo, dy] = String(disburseDateStr).split('-').map(Number);
     const dDate = new Date(yr, mo - 1, dy);
     const firstDate = new Date(dDate);
     firstDate.setDate(firstDate.getDate() + 2);
     const firstStr = toDateStr(firstDate);
 
-    // ১. Disburse টেবিলে ঢুকাবো
+    // ১. Disburse টেবিলে ঢুকাবো - ১ম + ২য় কোডের সব কলাম একসাথে
     const [r] = await db.query(
       `INSERT INTO loan_disbursements
-      (proposal_id, approval_no, member_id, member_name, branch_code, samity_code, loan_name, disburse_amount, duration_month, yearly_sc_rate, total_service_charge, total_repay, installment_type, total_installment_no, total_installment, principal_installment, sc_installment, welfare_fund, savings_balance, share_balance, disburse_date, first_installment_date, transaction_type, status)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'Disbursed')`,
+      (proposal_id, approval_no, member_id, member_name, branch_code, samity_code, officer_code, company_id, loan_name, loan_type, disburse_amount, duration_month, yearly_sc_rate, total_service_charge, total_repay, installment_type, total_installment_no, total_installment, per_installment, principal_installment, sc_installment, welfare_fund, savings_balance, share_balance, disburse_date, first_installment_date, transaction_type, status)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'Disbursed')`,
       [
         b.proposal_id,
         b.approval_no || b.proposal_id,
@@ -1383,7 +1518,10 @@ app.post('/api/loan-disburse', async (req, res) => {
         b.member_name,
         b.branch_code || '02',
         b.samity_code || '',
+        b.officer_code || null, // ২য় কোড থেকে
+        b.company_id || null,   // ২য় কোড থেকে
         b.loan_name || (type === 'Weekly' ? 'Weekly Loan' : 'Daily Loan 5 Months'),
+        type,
         amount,
         duration,
         type === 'Weekly' ? 40 : 40,
@@ -1392,19 +1530,20 @@ app.post('/api/loan-disburse', async (req, res) => {
         type,
         instNo,
         totalInst,
+        totalInst, // per_installment = total_installment
         principalInst,
         scInst,
         finalWelfare,
         Number(b.savings_balance || 0),
         Number(b.share_balance || 100),
-        b.disburse_date,
+        disburseDateStr,
         firstStr,
         b.transaction_type || 'Cash',
       ]
     );
     const disbId = r.insertId;
 
-    // ২. Schedule বানাবো - Collection Sheet এ যাবে
+    // ২. Schedule বানাবো - ১ম কোডের শুক্রবার বাদ + ২য় কোডের Pending স্ট্যাটাস
     let cur = new Date(firstDate);
     for (let i = 1; i <= instNo; i++) {
       // শুক্রবার বাদ - Daily হইলে
@@ -1414,7 +1553,7 @@ app.post('/api/loan-disburse', async (req, res) => {
         continue;
       }
       await db.query(
-        `INSERT INTO loan_schedules (disbursement_id, proposal_id, member_id, installment_no, installment_date, principal_amount, sc_amount, total_amount) VALUES (?,?,?,?,?,?,?,?)`,
+        `INSERT INTO loan_schedules (disbursement_id, proposal_id, member_id, installment_no, installment_date, principal_amount, sc_amount, total_amount, installment_amount, status) VALUES (?,?,?,?,?,?,?,?,?, 'Pending')`,
         [
           disbId,
           b.proposal_id,
@@ -1424,20 +1563,34 @@ app.post('/api/loan-disburse', async (req, res) => {
           principalInst,
           scInst,
           totalInst,
+          totalInst,
         ]
       );
       cur.setDate(cur.getDate() + (type === 'Weekly' ? 7 : 1));
     }
 
-    // ৩. Proposal এর Status Disbursed করবো - যাতে আবার Disburse না হয়
+    // ৩. Proposal এর Status Disbursed করবো - [১ম কোড]
     try {
       await db.query(`UPDATE loan_proposals SET status = 'Disbursed' WHERE id = ?`, [
         b.proposal_id,
       ]);
     } catch (e) {}
 
+    // ৪. ✅ [২য় কোড] BRIDGE - Collection Sheet এর জন্য active_loans এ ঢুকবে - আজকে টার্গেট ০
+    try {
+      await db.query(
+        `INSERT INTO active_loans (member_id, name, branch_code, samity_code, officer_code, disburseAmount, disburseDate, totalDue, total_balance, collected, targetToday, accumulatedDue, totalSavings, loan_type, first_installment_date, total_installment, status, company_id)
+         VALUES (?,?,?,?,?,?,?, ?, ?, 0, 0, 0, 0, ?, ?, ?, 'Active', ?)
+         ON DUPLICATE KEY UPDATE disburseAmount=VALUES(disburseAmount), totalDue=VALUES(totalDue), total_balance=VALUES(total_balance), targetToday=0, first_installment_date=VALUES(first_installment_date), loan_type=VALUES(loan_type), status='Active'`,
+        [b.member_id, b.member_name, b.branch_code || '02', b.samity_code || '', b.officer_code || null, amount, disburseDateStr, totalRepay, totalRepay, type, firstStr, instNo, b.company_id || null]
+      );
+    } catch (e) {
+      console.error('active_loans bridge error:', e.message);
+    }
+
     res.json({
       success: true,
+      message: "Disburse হইছে - আজকে টার্গেট ০, কালকে থেকে টার্গেট আসবে",
       disbursement_id: disbId,
       total_repay: totalRepay,
       total_installment: totalInst,
