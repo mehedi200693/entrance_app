@@ -200,65 +200,76 @@ app.get('/api/get-collection-data', async (req, res) => {
     const { company_id, branch_code, officer_code, samity_code, date } = req.query;
     const appDateStr = date || new Date().toISOString().slice(0,10);
     const appDate = new Date(appDateStr);
+    console.log("Collection Filter:", { company_id, branch_code, officer_code, samity_code, appDateStr });
 
-    const [rows] = await db.query(
-      `SELECT * FROM active_loans WHERE company_id=? AND status='Active' AND branch_code=? AND (officer_code=? OR ?='') AND (samity_code=? OR ?='')`,
-      [company_id, branch_code, officer_code, officer_code, samity_code, samity_code]
-    );
+    // ✅ আপনার টেবিলের আসল নাম: disburseDate, totalDue, disburseAmount
+    let where = `WHERE status='Active'`;
+    let params = [];
+    if (company_id) { where += ` AND company_id=?`; params.push(company_id); }
+    if (branch_code) { where += ` AND TRIM(branch_code)=TRIM(?)`; params.push(branch_code); }
+    if (officer_code) { where += ` AND TRIM(officer_code)=TRIM(?)`; params.push(officer_code); }
+    if (samity_code) { where += ` AND TRIM(samity_code)=TRIM(?)`; params.push(samity_code); }
+
+    const [rows] = await db.query(`SELECT * FROM active_loans ${where}`, params);
+    console.log("Collection Found:", rows.length);
 
     const out = rows.map(r => {
-      const disb = new Date(r.disburseDate);
-      const first = new Date(r.first_installment_date || r.disburseDate);
-      const totalInst = r.total_installment || (r.loan_type === 'Weekly' ? 28 : 120);
-      const perKisti = Math.round(parseFloat(r.totalDue || 0) / 1); // নিচে ঠিক হিসাব
+      // ✅ disburseDate - 27-11-2026 হইতে পারে, 2026-11-27 হইতে পারে - ২টাই চলবে
+      let disbStr = (r.disburseDate || '').toString();
+      let firstStr = (r.first_installment_date || '').toString();
+      let firstDate;
+      if (firstStr) {
+        firstDate = firstStr.includes('-') && firstStr.split('-')[0].length === 2
+          ? new Date(firstStr.split('-').reverse().join('-'))
+          : new Date(firstStr);
+      } else if (disbStr) {
+        let d = disbStr.includes('-') && disbStr.split('-')[0].length === 2
+          ? new Date(disbStr.split('-').reverse().join('-'))
+          : new Date(disbStr);
+        firstDate = new Date(d);
+        firstDate.setDate(firstDate.getDate() + (r.loan_type === 'Weekly' ? 7 : 1));
+      } else firstDate = appDate;
 
-      // ✅ টোটাল কিস্তি থেকে ১ কিস্তির টাকা বের করবো - disburseAmount / totalInst না, total_repay / totalInst
-      // আপনার টেবিলে total_repay না থাকলে totalDue দিয়া হিসাব - নিচেরটা ব্যবহার করেন
+      const totalInst = r.total_installment || (r.loan_type === 'Weekly' ? 28 : 120);
       const totalRepay = parseFloat(r.total_repay || r.totalDue || 0);
       const oneKisti = totalInst > 0 ? Math.round(totalRepay / totalInst) : 0;
 
-      // ✅ কয় নম্বর কিস্তি আজকে? 
-      // Daily: firstDate থেকে appDate পর্যন্ত দিন গুনবো
-      // Weekly: সপ্তাহ গুনবো
-      let kistiNo = 0;
-      if (appDate >= first) {
-        if (r.loan_type === 'Weekly') kistiNo = Math.floor((appDate - first) / (7*24*60*60*1000)) + 1;
-        else kistiNo = Math.floor((appDate - first) / (24*60*60*1000)) + 1;
-      }
-
-      // ✅ টার্গেট লজিক - এইটাই আপনি চাইছেন
+      // ✅ আপনার নিয়ম: আজকে ঋণ দিলে আজকে ০, কালকে থেকে টার্গেট, ১২০ শেষ হইলে আবার ০
       let targetToday = 0;
-      if (appDate < first) {
-        targetToday = 0; // ✅ আজকে ঋণ দিছে, আজকে টার্গেট ০
-      } else if (kistiNo > totalInst) {
-        targetToday = 0; // ✅ ১২০ দিন শেষ, টার্গেট আবার ০
-      } else {
-        targetToday = oneKisti; // ✅ ১২০ দিন পর্যন্ত প্রতিদিন ১ কিস্তির টার্গেট
+      let kistiNo = 0;
+      if (appDate >= firstDate) {
+        const diffDays = Math.floor((appDate - firstDate) / (24*60*60*1000));
+        kistiNo = r.loan_type === 'Weekly' ? Math.floor(diffDays/7)+1 : diffDays+1;
+        if (kistiNo >= 1 && kistiNo <= totalInst) targetToday = oneKisti;
       }
 
       return {
-        id: r.member_id,
+        id: r.id,
         name: r.name,
-        ac_no: r.member_id,
+        ac_no: r.id,
         disburseDate: r.disburseDate,
         disburseAmount: r.disburseAmount,
         totalDue: r.totalDue,
-        total_balance: r.total_balance,
+        total_balance: r.totalDue,
         totalSavings: r.totalSavings || 0,
-        accumulatedDue: r.accumulatedDue || 0, // ✅ বকেয়া
+        gs_balance: r.gs_balance || 0,
+        vs_balance: r.vs_balance || 0,
+        accumulatedDue: r.accumulatedDue || 0,
         previous_due: r.accumulatedDue || 0,
         targetToday: targetToday,
+        target_today: targetToday,
         collected: 0,
-        installment_collected: 0,
         kistiNo: kistiNo,
-        loan_type: r.loan_type,
+        loan_type: r.loan_type || 'Daily',
         type: parseFloat(r.totalDue) > 0 ? 'Active' : 'Savings Only',
-        isSavedToday: r.isSavedToday || false,
+        isSavedToday: r.isSavedToday,
+        samity_code: r.samity_code,
+        officer_code: r.officer_code,
       };
     });
 
     res.json(out);
-  } catch (err) { res.status(500).json({ error: err.message }); }
+  } catch (err) { console.error(err); res.status(500).json({ error: err.message }); }
 });
 
 // 3.1 ফিন্যান্সিয়াল রিপোর্ট প্রিন্ট HTML
