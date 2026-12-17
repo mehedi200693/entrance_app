@@ -206,7 +206,7 @@ app.get('/api/get-collection-data', async (req, res) => {
     let where = `WHERE status='Active'`;
     let params = [];
     if (company_id) { where += ` AND company_id=?`; params.push(company_id); }
-    if (branch_code) { where += ` AND TRIM(branch_code)=TRIM(?)`; params.push(branch_code); }
+    if (branch_code) { where += ` AND LEFT(TRIM(samity_code), 2)=TRIM(?)`; params.push(branch_code); }
     if (officer_code) { where += ` AND TRIM(officer_code)=TRIM(?)`; params.push(officer_code); }
     if (samity_code) { where += ` AND TRIM(samity_code)=TRIM(?)`; params.push(samity_code); }
 
