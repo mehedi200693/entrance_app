@@ -1589,11 +1589,15 @@ app.post('/api/loan-disburse', async (req, res) => {
 
     // ৪. ✅ [২য় কোড] BRIDGE - Collection Sheet এর জন্য active_loans এ ঢুকবে - আজকে টার্গেট ০
     try {
+      const [prop] = await db.query("SELECT samity_code, officer_code, branch_code FROM loan_proposals WHERE id = ?", [b.proposal_id]);
+      const samity_code = prop[0]?.samity_code || b.samity_code || '';
+      const officer_code = prop[0]?.officer_code || b.officer_code || '';
+      const branch_code = prop[0]?.branch_code || b.branch_code || '02';
       await db.query(
         `INSERT INTO active_loans (member_id, name, branch_code, samity_code, officer_code, disburseAmount, disburseDate, totalDue, total_balance, collected, targetToday, accumulatedDue, totalSavings, loan_type, first_installment_date, total_installment, status, company_id)
          VALUES (?,?,?,?,?,?,?, ?, ?, 0, 0, 0, 0, ?, ?, ?, 'Active', ?)
-         ON DUPLICATE KEY UPDATE disburseAmount=VALUES(disburseAmount), totalDue=VALUES(totalDue), total_balance=VALUES(total_balance), targetToday=0, first_installment_date=VALUES(first_installment_date), loan_type=VALUES(loan_type), status='Active'`,
-        [b.member_id, b.member_name, b.branch_code || '02', b.samity_code || '', b.officer_code || null, amount, disburseDateStr, totalRepay, totalRepay, type, firstStr, instNo, b.company_id || null]
+         ON DUPLICATE KEY UPDATE disburseAmount=VALUES(disburseAmount), totalDue=VALUES(totalDue), samity_code=VALUES(samity_code), officer_code=VALUES(officer_code), branch_code=VALUES(branch_code), total_balance=VALUES(total_balance), targetToday=0, first_installment_date=VALUES(first_installment_date), loan_type=VALUES(loan_type), status='Active'`,
+        [b.member_id, b.member_name, branch_code, samity_code, officer_code, amount, disburseDateStr, totalRepay, totalRepay, type, firstStr, instNo, b.company_id || null]
       );
     } catch (e) {
       console.error('active_loans bridge error:', e.message);
