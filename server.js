@@ -1518,6 +1518,10 @@ app.post('/api/loan-disburse', async (req, res) => {
     const firstStr = toDateStr(firstDate);
 
     // ১. Disburse টেবিলে ঢুকাবো - ১ম + ২য় কোডের সব কলাম একসাথে
+    const [prop] = await db.query("SELECT samity_code, officer_code, branch_code FROM loan_proposals WHERE id = ?", [b.proposal_id]);
+      const samity_code = prop[0]?.samity_code || b.samity_code || '';
+      const officer_code = prop[0]?.officer_code || b.officer_code || '';
+      const branch_code = prop[0]?.branch_code || b.branch_code || '01';
     const [r] = await db.query(
       `INSERT INTO loan_disbursements
       (proposal_id, approval_no, member_id, member_name, branch_code, samity_code, officer_code, company_id, loan_name, loan_type, disburse_amount, duration_month, yearly_sc_rate, total_service_charge, total_repay, installment_type, total_installment_no, total_installment, per_installment, principal_installment, sc_installment, welfare_fund, savings_balance, share_balance, disburse_date, first_installment_date, transaction_type, status)
@@ -1527,10 +1531,10 @@ app.post('/api/loan-disburse', async (req, res) => {
         b.approval_no || b.proposal_id,
         b.member_id,
         b.member_name,
-        b.branch_code || '02',
-        b.samity_code || '',
-        b.officer_code || null, // ২য় কোড থেকে
-        b.company_id || null,   // ২য় কোড থেকে
+        branch_code,
+        samity_code,
+        officer_code,
+        b.company_id || null,
         b.loan_name || (type === 'Weekly' ? 'Weekly Loan' : 'Daily Loan 5 Months'),
         type,
         amount,
