@@ -1598,14 +1598,14 @@ app.post('/api/loan-disburse', async (req, res) => {
       const officer_code = prop[0]?.officer_code || b.officer_code || '';
       const branch_code = prop[0]?.branch_code || b.branch_code || '02';
       await db.query(
-        `INSERT INTO active_loans (member_id, name, branch_code, samity_code, officer_code, disburseAmount, disburseDate, totalDue, total_balance, collected, targetToday, accumulatedDue, totalSavings, loan_type, first_installment_date, total_installment, status, company_id)
-         VALUES (?,?,?,?,?,?,?, ?, ?, 0, 0, 0, 0, ?, ?, ?, 'Active', ?)
-         ON DUPLICATE KEY UPDATE disburseAmount=VALUES(disburseAmount), totalDue=VALUES(totalDue), samity_code=VALUES(samity_code), officer_code=VALUES(officer_code), branch_code=VALUES(branch_code), total_balance=VALUES(total_balance), targetToday=0, first_installment_date=VALUES(first_installment_date), loan_type=VALUES(loan_type), status='Active'`,
-        [b.member_id, b.member_name, branch_code, samity_code, officer_code, amount, disburseDateStr, totalRepay, totalRepay, type, firstStr, instNo, b.company_id || null]
-      );
-    } catch (e) {
-      console.error('active_loans bridge error:', e.message);
-    }
+        `INSERT INTO active_loans (id, name, branch_code, samity_code, officer_code, disburseAmount, disburseDate, totalDue, total_balance, collected, targetToday, accumulatedDue, totalSavings, loan_type, first_installment_date, total_installment, per_installment, status, company_id) 
+     VALUES (?,?,?,?,?,?,?, ?, ?, 0, 0, 0, 0, ?, ?, ?, ?, 'Active', ?) 
+     ON DUPLICATE KEY UPDATE disburseAmount=VALUES(disburseAmount), totalDue=VALUES(totalDue), samity_code=VALUES(samity_code), officer_code=VALUES(officer_code), branch_code=VALUES(branch_code), total_balance=VALUES(total_balance), targetToday=0, first_installment_date=VALUES(first_installment_date), loan_type=VALUES(loan_type), per_installment=VALUES(per_installment), status='Active'`,
+    [b.member_id, b.member_name, branch_code, samity_code, officer_code, amount, disburseDateStr, totalRepay, totalRepay, type, firstStr, instNo, totalInst, b.company_id || null]
+  );
+} catch (e) {
+  console.error('active_loans bridge error:', e.message);
+}
 
     res.json({
       success: true,
